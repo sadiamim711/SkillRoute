@@ -27,8 +27,18 @@ _ACTIVE_ENGINE: str | None = None
 
 MYSQL_TABLE_STATEMENTS = [
     """
+    CREATE TABLE IF NOT EXISTS users (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      email VARCHAR(255) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS roadmaps (
       id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NULL,
       title VARCHAR(200) NOT NULL,
       target_role VARCHAR(150) NOT NULL,
       level VARCHAR(50) NOT NULL,
@@ -36,7 +46,9 @@ MYSQL_TABLE_STATEMENTS = [
       total_weeks INT NOT NULL DEFAULT 4,
       estimated_hours INT NOT NULL DEFAULT 40,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_roadmaps_user_id (user_id),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     )
     """,
     """
@@ -66,8 +78,18 @@ MYSQL_TABLE_STATEMENTS = [
 
 SQLITE_TABLE_STATEMENTS = [
     """
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS roadmaps (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NULL,
       title TEXT NOT NULL,
       target_role TEXT NOT NULL,
       level TEXT NOT NULL,
@@ -75,9 +97,11 @@ SQLITE_TABLE_STATEMENTS = [
       total_weeks INTEGER NOT NULL DEFAULT 4,
       estimated_hours INTEGER NOT NULL DEFAULT 40,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_roadmaps_user_id ON roadmaps(user_id)",
     """
     CREATE TABLE IF NOT EXISTS phases (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,6 +149,31 @@ def _connect_sqlite() -> sqlite3.Connection:
     return conn
 
 
+def _migrate_mysql_user_id(cursor: Any, db_name: str) -> None:
+    cursor.execute(
+        """
+        SELECT COUNT(*) FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'roadmaps' AND COLUMN_NAME = 'user_id'
+        """,
+        (db_name,),
+    )
+    has_col = cursor.fetchone()[0] > 0
+    if not has_col:
+        cursor.execute("ALTER TABLE roadmaps ADD COLUMN user_id INT NULL AFTER id")
+        cursor.execute("CREATE INDEX idx_roadmaps_user_id ON roadmaps(user_id)")
+        logger.info("Migrated MySQL roadmaps table to add nullable user_id column.")
+
+
+def _migrate_sqlite_user_id(conn: sqlite3.Connection) -> None:
+    cols = [row["name"] for row in conn.execute("PRAGMA table_info(roadmaps)").fetchall()]
+    if "user_id" not in cols:
+        conn.execute(
+            "ALTER TABLE roadmaps ADD COLUMN user_id INTEGER NULL REFERENCES users(id) ON DELETE CASCADE"
+        )
+        logger.info("Migrated SQLite roadmaps table to add nullable user_id column.")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_roadmaps_user_id ON roadmaps(user_id)")
+
+
 def _init_mysql() -> str:
     if mysql is None:
         raise RuntimeError("mysql-connector-python is not installed")
@@ -142,6 +191,7 @@ def _init_mysql() -> str:
         cursor.execute(f"USE `{safe_db}`")
         for stmt in MYSQL_TABLE_STATEMENTS:
             cursor.execute(stmt)
+        _migrate_mysql_user_id(cursor, safe_db)
         conn.commit()
         cursor.close()
     finally:
@@ -153,7 +203,10 @@ def _init_sqlite() -> str:
     conn = _connect_sqlite()
     try:
         for stmt in SQLITE_TABLE_STATEMENTS:
+            if stmt.strip().upper().startswith("CREATE INDEX"):
+                continue
             conn.execute(stmt)
+        _migrate_sqlite_user_id(conn)
         conn.commit()
     finally:
         conn.close()
@@ -234,6 +287,12 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return {k: _to_json_value(v) for k, v in dict(row).items()}
 
 
+def _public_user(row: Any) -> dict[str, Any]:
+    data = _row_to_dict(row)
+    data.pop("password_hash", None)
+    return data
+
+
 def _format_module(row: Any) -> dict[str, Any]:
     data = _row_to_dict(row)
     data["duration_hours"] = float(data.get("duration_hours") or 0.0)
@@ -276,10 +335,110 @@ def _compute_stats(phases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _is_unique_violation(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "unique" in str(exc).lower()
+    errno = getattr(exc, "errno", None)
+    return errno == 1062
+
+
+class EmailAlreadyExistsError(Exception):
+    """Raised when registering an email that already exists."""
+
+
+# --- User helpers ---
+
+
+def create_user(name: str, email: str, password_hash: str) -> dict[str, Any]:
+    """Create a user record and return its public fields."""
+    norm_email = email.strip().lower()
+    clean_name = name.strip()[:120]
+    with get_db() as (conn, engine):
+        try:
+            cur = _execute(
+                conn,
+                engine,
+                """
+                INSERT INTO users (name, email, password_hash)
+                VALUES (%s, %s, %s)
+                """,
+                (clean_name, norm_email[:255], password_hash),
+            )
+            user_id = int(cur.lastrowid)
+            if engine == "mysql":
+                cur.close()
+            conn.commit()
+
+            fetch = _execute(
+                conn,
+                engine,
+                "SELECT id, name, email, created_at FROM users WHERE id = %s",
+                (user_id,),
+            )
+            row = fetch.fetchone()
+            if engine == "mysql":
+                fetch.close()
+            if not row:
+                raise RuntimeError("Failed to reload created user")
+            return _public_user(row)
+        except Exception as exc:
+            conn.rollback()
+            if _is_unique_violation(exc):
+                raise EmailAlreadyExistsError("Email is already registered") from exc
+            raise
+
+
+def get_user_by_email(email: str) -> dict[str, Any] | None:
+    """Return full user record (including password_hash) for authentication."""
+    norm_email = email.strip().lower()
+    with get_db() as (conn, engine):
+        cur = _execute(
+            conn,
+            engine,
+            "SELECT id, name, email, password_hash, created_at FROM users WHERE email = %s",
+            (norm_email,),
+        )
+        row = cur.fetchone()
+        if engine == "mysql":
+            cur.close()
+        return _row_to_dict(row) if row else None
+
+
+def get_user_by_id(user_id: int) -> dict[str, Any] | None:
+    """Return public user record by ID (without password_hash)."""
+    with get_db() as (conn, engine):
+        cur = _execute(
+            conn,
+            engine,
+            "SELECT id, name, email, created_at FROM users WHERE id = %s",
+            (int(user_id),),
+        )
+        row = cur.fetchone()
+        if engine == "mysql":
+            cur.close()
+        return _public_user(row) if row else None
+
+
+# --- Roadmap helpers (scoped to user_id) ---
+
+
 def _fetch_roadmap_with_conn(
-    conn: Any, engine: str, roadmap_id: int
+    conn: Any, engine: str, roadmap_id: int, user_id: int | None = None
 ) -> dict[str, Any] | None:
-    cur = _execute(conn, engine, "SELECT * FROM roadmaps WHERE id = %s", (roadmap_id,))
+    if user_id is not None:
+        cur = _execute(
+            conn,
+            engine,
+            "SELECT * FROM roadmaps WHERE id = %s AND user_id = %s",
+            (roadmap_id, int(user_id)),
+        )
+    else:
+        cur = _execute(
+            conn,
+            engine,
+            "SELECT * FROM roadmaps WHERE id = %s",
+            (roadmap_id,),
+        )
     row = cur.fetchone()
     if engine == "mysql":
         cur.close()
@@ -330,8 +489,8 @@ def _fetch_roadmap_with_conn(
     return roadmap
 
 
-def create_roadmap(payload: dict[str, Any]) -> dict[str, Any]:
-    """Insert a roadmap with its phases and modules in a single transaction."""
+def create_roadmap(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
+    """Insert a roadmap owned by user_id with its phases and modules."""
     with get_db() as (conn, engine):
         try:
             cur = _execute(
@@ -339,10 +498,11 @@ def create_roadmap(payload: dict[str, Any]) -> dict[str, Any]:
                 engine,
                 """
                 INSERT INTO roadmaps
-                  (title, target_role, level, weekly_hours, total_weeks, estimated_hours)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                  (user_id, title, target_role, level, weekly_hours, total_weeks, estimated_hours)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
+                    int(user_id),
                     str(payload["title"])[:200],
                     str(payload["target_role"])[:150],
                     str(payload["level"])[:50],
@@ -398,7 +558,7 @@ def create_roadmap(payload: dict[str, Any]) -> dict[str, Any]:
                         m_cur.close()
 
             conn.commit()
-            created = _fetch_roadmap_with_conn(conn, engine, roadmap_id)
+            created = _fetch_roadmap_with_conn(conn, engine, roadmap_id, user_id=user_id)
             if created is None:
                 raise RuntimeError("Failed to reload created roadmap")
             return created
@@ -407,13 +567,14 @@ def create_roadmap(payload: dict[str, Any]) -> dict[str, Any]:
             raise
 
 
-def list_roadmaps() -> list[dict[str, Any]]:
-    """Return all saved roadmaps ordered newest first with progress summaries."""
+def list_roadmaps(user_id: int) -> list[dict[str, Any]]:
+    """Return all saved roadmaps owned by user_id ordered newest first."""
     with get_db() as (conn, engine):
         cur = _execute(
             conn,
             engine,
-            "SELECT * FROM roadmaps ORDER BY updated_at DESC, id DESC",
+            "SELECT * FROM roadmaps WHERE user_id = %s ORDER BY updated_at DESC, id DESC",
+            (int(user_id),),
         )
         rows = cur.fetchall()
         if engine == "mysql":
@@ -421,22 +582,22 @@ def list_roadmaps() -> list[dict[str, Any]]:
 
         roadmaps: list[dict[str, Any]] = []
         for row in rows:
-            item = _fetch_roadmap_with_conn(conn, engine, int(row["id"]))
+            item = _fetch_roadmap_with_conn(conn, engine, int(row["id"]), user_id=user_id)
             if item is not None:
                 roadmaps.append(item)
         return roadmaps
 
 
-def get_roadmap(roadmap_id: int) -> dict[str, Any] | None:
-    """Return a single roadmap with nested phases and modules."""
+def get_roadmap(roadmap_id: int, user_id: int) -> dict[str, Any] | None:
+    """Return a single roadmap owned by user_id with nested phases and modules."""
     with get_db() as (conn, engine):
-        return _fetch_roadmap_with_conn(conn, engine, roadmap_id)
+        return _fetch_roadmap_with_conn(conn, engine, roadmap_id, user_id=user_id)
 
 
 def toggle_module(
-    module_id: int, is_completed: bool | None = None
+    module_id: int, user_id: int, is_completed: bool | None = None
 ) -> dict[str, Any] | None:
-    """Toggle (or explicitly set) a module's completion state."""
+    """Toggle (or explicitly set) completion state for a module owned by user_id."""
     with get_db() as (conn, engine):
         try:
             cur = _execute(
@@ -446,9 +607,10 @@ def toggle_module(
                 SELECT m.*, p.roadmap_id
                 FROM modules m
                 INNER JOIN phases p ON p.id = m.phase_id
-                WHERE m.id = %s
+                INNER JOIN roadmaps r ON r.id = p.roadmap_id
+                WHERE m.id = %s AND r.user_id = %s
                 """,
-                (module_id,),
+                (module_id, int(user_id)),
             )
             row = cur.fetchone()
             if engine == "mysql":
@@ -485,7 +647,7 @@ def toggle_module(
             if engine == "mysql":
                 m_cur.close()
 
-            roadmap = _fetch_roadmap_with_conn(conn, engine, roadmap_id)
+            roadmap = _fetch_roadmap_with_conn(conn, engine, roadmap_id, user_id=user_id)
             return {
                 "module": updated_mod,
                 "roadmap_id": roadmap_id,
@@ -496,15 +658,15 @@ def toggle_module(
             raise
 
 
-def delete_roadmap(roadmap_id: int) -> bool:
-    """Delete a roadmap and cascade-delete its phases and modules."""
+def delete_roadmap(roadmap_id: int, user_id: int) -> bool:
+    """Delete a roadmap owned by user_id and cascade-delete its phases and modules."""
     with get_db() as (conn, engine):
         try:
             cur = _execute(
                 conn,
                 engine,
-                "DELETE FROM roadmaps WHERE id = %s",
-                (roadmap_id,),
+                "DELETE FROM roadmaps WHERE id = %s AND user_id = %s",
+                (roadmap_id, int(user_id)),
             )
             deleted = cur.rowcount > 0
             if engine == "mysql":

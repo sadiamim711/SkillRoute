@@ -1,6 +1,20 @@
+const rawApiBase = import.meta.env.VITE_API_BASE_URL;
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:5000'
+  rawApiBase !== undefined
+    ? rawApiBase
+    : import.meta.env.DEV
+      ? 'http://127.0.0.1:5000'
+      : ''
 ).replace(/\/+$/, '');
+
+export class ApiError extends Error {
+  constructor(message, status, data = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+  }
+}
 
 function capitalize(value) {
   if (!value) return 'Guide';
@@ -91,10 +105,12 @@ async function apiRequest(path, options = {}) {
     response = await fetch(url, {
       ...options,
       headers,
+      credentials: 'include',
     });
   } catch {
-    throw new Error(
-      `Cannot reach the SkillRoute API at ${API_BASE_URL}. Make sure the Flask backend is running.`
+    throw new ApiError(
+      `Cannot reach the SkillRoute API at ${API_BASE_URL}. Make sure the Flask backend is running.`,
+      0
     );
   }
 
@@ -106,17 +122,50 @@ async function apiRequest(path, options = {}) {
 
   if (!response.ok) {
     const serverMessage = data?.error || data?.message;
-    throw new Error(
-      serverMessage || `Request failed (${response.status} ${response.statusText})`
-    );
+    const fallbackMessage =
+      response.status === 401
+        ? 'Authentication required. Please sign in.'
+        : `Request failed (${response.status} ${response.statusText})`;
+    throw new ApiError(serverMessage || fallbackMessage, response.status, data);
   }
 
   return data;
 }
 
+// --- Health ---
+
 export async function checkHealth() {
   return apiRequest('/api/health');
 }
+
+// --- Auth ---
+
+export async function registerUser({ name, email, password }) {
+  const data = await apiRequest('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ name, email, password }),
+  });
+  return data?.user || null;
+}
+
+export async function loginUser({ email, password }) {
+  const data = await apiRequest('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  return data?.user || null;
+}
+
+export async function logoutUser() {
+  return apiRequest('/api/auth/logout', { method: 'POST' });
+}
+
+export async function getCurrentUser() {
+  const data = await apiRequest('/api/auth/me');
+  return data?.user || null;
+}
+
+// --- Roadmaps ---
 
 export async function generateRoadmap({ target_role, level, weekly_hours }) {
   const data = await apiRequest('/api/roadmaps/generate', {

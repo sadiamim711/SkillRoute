@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import AuthView from './components/AuthView';
 import Navbar from './components/Navbar';
 import GoalForm from './components/GoalForm';
 import RoadmapBoard from './components/RoadmapBoard';
@@ -7,8 +8,10 @@ import {
   checkHealth,
   deleteRoadmap,
   generateRoadmap,
+  getCurrentUser,
   getRoadmap,
   listRoadmaps,
+  logoutUser,
   toggleModule,
 } from './services/api';
 
@@ -19,11 +22,15 @@ const DEFAULT_FORM = {
 };
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [user, setUser] = useState(null);
+  const [authNotice, setAuthNotice] = useState('');
+
   const [activeView, setActiveView] = useState('workspace');
   const [formValues, setFormValues] = useState(DEFAULT_FORM);
   const [savedRoutes, setSavedRoutes] = useState([]);
   const [activeRoadmap, setActiveRoadmap] = useState(null);
-  const [status, setStatus] = useState('loading'); // 'ready' | 'loading' | 'empty' | 'error'
+  const [status, setStatus] = useState('empty'); // 'ready' | 'loading' | 'empty' | 'error'
   const [errorMessage, setErrorMessage] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [dbEngine, setDbEngine] = useState(null);
@@ -44,48 +51,125 @@ export default function App() {
     };
   }, []);
 
-  const loadAllRoadmaps = useCallback(async ({ selectFirst = false } = {}) => {
-    lastActionRef.current = () => loadAllRoadmaps({ selectFirst });
-    setStatus('loading');
-    setErrorMessage('');
+  const handleUnauthorized = useCallback(
+    (message = 'Your session has expired. Please sign in again.') => {
+      setUser(null);
+      setSavedRoutes([]);
+      setActiveRoadmap(null);
+      setActiveView('workspace');
+      setStatus('empty');
+      setErrorMessage('');
+      setAuthNotice(message);
+      showToast('Please sign in to continue.', 'error');
+    },
+    [showToast]
+  );
 
-    try {
-      const [healthResult, routes] = await Promise.all([
-        checkHealth().catch(() => null),
-        listRoadmaps(),
-      ]);
+  const loadAllRoadmaps = useCallback(
+    async ({ selectFirst = false } = {}) => {
+      lastActionRef.current = () => loadAllRoadmaps({ selectFirst });
+      setStatus('loading');
+      setErrorMessage('');
 
-      if (healthResult?.db_engine) {
+      try {
+        const routes = await listRoadmaps();
+        setSavedRoutes(routes);
+
+        if (selectFirst) {
+          if (routes.length > 0) {
+            setActiveRoadmap(routes[0]);
+            setFormValues({
+              targetSkill: routes[0].targetSkill || DEFAULT_FORM.targetSkill,
+              level: routes[0].level || DEFAULT_FORM.level,
+              weeklyHours: routes[0].weeklyHours || DEFAULT_FORM.weeklyHours,
+            });
+            setStatus('ready');
+          } else {
+            setActiveRoadmap(null);
+            setStatus('empty');
+          }
+        } else {
+          setStatus((prev) =>
+            prev === 'loading' ? (routes.length > 0 ? 'ready' : 'empty') : prev
+          );
+        }
+      } catch (err) {
+        if (err.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        setErrorMessage(err.message || 'Failed to load roadmaps from the backend API.');
+        setStatus('error');
+      }
+    },
+    [handleUnauthorized]
+  );
+
+  // Check session + API health on initial load
+  useEffect(() => {
+    let active = true;
+
+    async function bootstrap() {
+      const healthResult = await checkHealth().catch(() => null);
+      if (active && healthResult?.db_engine) {
         setDbEngine(healthResult.db_engine);
       }
 
-      setSavedRoutes(routes);
-
-      if (selectFirst) {
-        if (routes.length > 0) {
-          setActiveRoadmap(routes[0]);
-          setFormValues({
-            targetSkill: routes[0].targetSkill || DEFAULT_FORM.targetSkill,
-            level: routes[0].level || DEFAULT_FORM.level,
-            weeklyHours: routes[0].weeklyHours || DEFAULT_FORM.weeklyHours,
-          });
-          setStatus('ready');
-        } else {
-          setActiveRoadmap(null);
-          setStatus('empty');
+      try {
+        const me = await getCurrentUser();
+        if (!active) return;
+        setUser(me);
+        setAuthNotice('');
+        setAuthChecked(true);
+        if (me) {
+          await loadAllRoadmaps({ selectFirst: true });
         }
-      } else {
-        setStatus((prev) => (prev === 'loading' ? (routes.length > 0 ? 'ready' : 'empty') : prev));
+      } catch (err) {
+        if (!active) return;
+        if (err.status === 401) {
+          setUser(null);
+        } else {
+          setUser(null);
+          setAuthNotice(err.message || '');
+        }
+        setAuthChecked(true);
       }
-    } catch (err) {
-      setErrorMessage(err.message || 'Failed to load roadmaps from the backend API.');
-      setStatus('error');
     }
-  }, []);
 
-  useEffect(() => {
-    loadAllRoadmaps({ selectFirst: true });
+    bootstrap();
+    return () => {
+      active = false;
+    };
   }, [loadAllRoadmaps]);
+
+  async function handleAuthSuccess(authenticatedUser, mode) {
+    setUser(authenticatedUser);
+    setAuthNotice('');
+    setActiveView('workspace');
+    showToast(
+      mode === 'register'
+        ? `Welcome to SkillRoute, ${authenticatedUser.name}!`
+        : `Signed in as ${authenticatedUser.name}`
+    );
+    await loadAllRoadmaps({ selectFirst: true });
+  }
+
+  async function handleLogout() {
+    try {
+      await logoutUser();
+    } catch {
+      // Clear local session state even if server call fails
+    }
+    setUser(null);
+    setSavedRoutes([]);
+    setActiveRoadmap(null);
+    setFormValues(DEFAULT_FORM);
+    setActiveView('workspace');
+    setStatus('empty');
+    setErrorMessage('');
+    setAuthNotice('You have been signed out.');
+    showToast('Signed out');
+  }
 
   async function handleGenerate(values) {
     const targetRole = values.targetSkill.trim();
@@ -112,6 +196,10 @@ export default function App() {
         created.source === 'gemini' ? 'Gemini AI' : 'structured fallback';
       showToast(`Generated "${created.title}" (${sourceLabel})`);
     } catch (err) {
+      if (err.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       setErrorMessage(err.message || 'Unable to generate roadmap.');
       setStatus('error');
       showToast(err.message || 'Failed to generate roadmap', 'error');
@@ -131,7 +219,6 @@ export default function App() {
 
     const nextCompleted = !targetMod.completed;
 
-    // Optimistic update for snappy checkbox UX
     const optimistic = {
       ...activeRoadmap,
       updatedAt: 'Just now',
@@ -177,7 +264,10 @@ export default function App() {
         prev.map((route) => (route.id === synced.id ? synced : route))
       );
     } catch (err) {
-      // Revert optimistic toggle on failure
+      if (err.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       setActiveRoadmap(previousRoadmap);
       setSavedRoutes((prev) =>
         prev.map((route) =>
@@ -208,6 +298,10 @@ export default function App() {
       setStatus('ready');
       showToast(`Opened "${detail.title}"`);
     } catch (err) {
+      if (err.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       setErrorMessage(err.message || 'Could not load selected roadmap.');
       setStatus('error');
       showToast(err.message || 'Failed to load roadmap', 'error');
@@ -226,6 +320,10 @@ export default function App() {
       }
       showToast(`Deleted "${target?.title || 'roadmap'}"`);
     } catch (err) {
+      if (err.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       showToast(err.message || 'Failed to delete roadmap', 'error');
     }
   }
@@ -248,9 +346,13 @@ export default function App() {
     if (view === 'saved') {
       listRoadmaps()
         .then((routes) => setSavedRoutes(routes))
-        .catch((err) =>
-          showToast(err.message || 'Could not refresh saved routes.', 'error')
-        );
+        .catch((err) => {
+          if (err.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          showToast(err.message || 'Could not refresh saved routes.', 'error');
+        });
     }
   }
 
@@ -262,6 +364,45 @@ export default function App() {
     }
   }
 
+  // Initial session check splash
+  if (!authChecked) {
+    return (
+      <div className="bg-route-grid flex min-h-screen flex-col items-center justify-center gap-3 text-slate-700">
+        <span className="h-7 w-7 animate-spin rounded-full border-3 border-teal-200 border-t-teal-600" />
+        <p className="text-sm font-semibold">Checking session...</p>
+      </div>
+    );
+  }
+
+  // Gate workspace & saved routes behind authentication
+  if (!user) {
+    return (
+      <>
+        <AuthView
+          dbEngine={dbEngine}
+          onAuthSuccess={handleAuthSuccess}
+          notice={authNotice}
+        />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white shadow-lg ring-1 ring-white/10 ${
+              toast.tone === 'error' ? 'bg-rose-600' : 'bg-slate-900'
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                toast.tone === 'error' ? 'bg-rose-200' : 'bg-teal-400'
+              }`}
+            />
+            {toast.message}
+          </div>
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="bg-route-grid min-h-screen text-slate-900">
       <Navbar
@@ -269,8 +410,10 @@ export default function App() {
         onChangeView={handleChangeView}
         savedCount={savedRoutes.length}
         dbEngine={dbEngine}
+        user={user}
         onLoadSample={handleLoadSample}
         onReset={handleReset}
+        onLogout={handleLogout}
       />
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8">

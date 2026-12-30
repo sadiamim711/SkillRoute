@@ -3,11 +3,15 @@ import logging
 import math
 import os
 import re
+from functools import wraps
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request, send_from_directory, session
 from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 import db
 
@@ -23,10 +27,66 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__)
-CORS(app)
+FRONTEND_DIST = (Path(__file__).resolve().parent.parent / "frontend" / "dist").resolve()
+
+app = Flask(__name__, static_folder=None)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+_is_prod = os.getenv("FLASK_ENV", "").strip().lower() == "production" or bool(
+    os.getenv("RENDER")
+)
+
+# Session configuration
+app.config["SECRET_KEY"] = (
+    os.getenv("SECRET_KEY") or "skillroute-dev-secret-change-me"
+)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = _env_bool("SESSION_COOKIE_SECURE", _is_prod)
+
+# Enable credentials for session cookies from allowed frontend origins (dev/cross-origin)
+_raw_origins = os.getenv(
+    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+)
+_cors_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+_render_url = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+if _render_url and _render_url not in _cors_origins:
+    _cors_origins.append(_render_url)
+CORS(app, origins=_cors_origins, supports_credentials=True)
 
 VALID_LEVELS = {"Beginner", "Intermediate", "Advanced"}
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _current_user() -> dict[str, Any] | None:
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+    user = db.get_user_by_id(int(user_id))
+    if user is None:
+        session.clear()
+        return None
+    return user
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        user = _current_user()
+        if user is None:
+            return jsonify({"error": "Authentication required"}), 401
+        g.current_user = user
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _is_valid_api_key(key: str | None) -> bool:
@@ -261,12 +321,83 @@ def _generate_with_gemini(
 db.init_db()
 
 
+# --- Health Check ---
+
+
 @app.route("/api/health", methods=["GET"])
 def health_check():
     return jsonify({"status": "ok", "db_engine": db.get_engine()})
 
 
+# --- Authentication Endpoints ---
+
+
+@app.route("/api/auth/register", methods=["POST"])
+def auth_register():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
+
+    if not name:
+        return jsonify({"error": "Name is required"}), 400
+    if not email or not EMAIL_RE.match(email):
+        return jsonify({"error": "A valid email address is required"}), 400
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters"}), 400
+
+    password_hash = generate_password_hash(password)
+    try:
+        user = db.create_user(name=name, email=email, password_hash=password_hash)
+    except db.EmailAlreadyExistsError:
+        return jsonify({"error": "An account with this email already exists"}), 409
+    except Exception as exc:
+        logger.exception("Failed to register user: %s", exc)
+        return jsonify({"error": "Failed to register user"}), 500
+
+    session.clear()
+    session["user_id"] = user["id"]
+    return jsonify({"user": user}), 201
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
+
+    record = db.get_user_by_email(email)
+    if not record or not check_password_hash(record["password_hash"], password):
+        return jsonify({"error": "Invalid email or password"}), 401
+
+    public_user = {k: v for k, v in record.items() if k != "password_hash"}
+    session.clear()
+    session["user_id"] = public_user["id"]
+    return jsonify({"user": public_user})
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    session.clear()
+    return jsonify({"logged_out": True})
+
+
+@app.route("/api/auth/me", methods=["GET"])
+def auth_me():
+    user = _current_user()
+    if user is None:
+        return jsonify({"error": "Not authenticated"}), 401
+    return jsonify({"user": user})
+
+
+# --- Scoped Roadmap Endpoints ---
+
+
 @app.route("/api/roadmaps/generate", methods=["POST"])
+@login_required
 def generate_roadmap():
     data = request.get_json(silent=True) or {}
 
@@ -303,7 +434,7 @@ def generate_roadmap():
         source = "fallback"
 
     try:
-        created = db.create_roadmap(roadmap_payload)
+        created = db.create_roadmap(roadmap_payload, user_id=g.current_user["id"])
         created["source"] = source
         return jsonify(created), 201
     except Exception as exc:
@@ -312,9 +443,10 @@ def generate_roadmap():
 
 
 @app.route("/api/roadmaps", methods=["GET"])
+@login_required
 def get_roadmaps():
     try:
-        roadmaps = db.list_roadmaps()
+        roadmaps = db.list_roadmaps(user_id=g.current_user["id"])
         return jsonify({"roadmaps": roadmaps})
     except Exception as exc:
         logger.exception("Failed to list roadmaps: %s", exc)
@@ -322,9 +454,10 @@ def get_roadmaps():
 
 
 @app.route("/api/roadmaps/<int:roadmap_id>", methods=["GET"])
+@login_required
 def get_roadmap_detail(roadmap_id: int):
     try:
-        roadmap = db.get_roadmap(roadmap_id)
+        roadmap = db.get_roadmap(roadmap_id, user_id=g.current_user["id"])
         if roadmap is None:
             return jsonify({"error": "Roadmap not found"}), 404
         return jsonify(roadmap)
@@ -334,6 +467,7 @@ def get_roadmap_detail(roadmap_id: int):
 
 
 @app.route("/api/modules/<int:module_id>/toggle", methods=["PATCH"])
+@login_required
 def toggle_module_completion(module_id: int):
     data = request.get_json(silent=True) or {}
     explicit_state = None
@@ -341,7 +475,9 @@ def toggle_module_completion(module_id: int):
         explicit_state = bool(data["is_completed"])
 
     try:
-        result = db.toggle_module(module_id, is_completed=explicit_state)
+        result = db.toggle_module(
+            module_id, user_id=g.current_user["id"], is_completed=explicit_state
+        )
         if result is None:
             return jsonify({"error": "Module not found"}), 404
         return jsonify(result)
@@ -351,9 +487,10 @@ def toggle_module_completion(module_id: int):
 
 
 @app.route("/api/roadmaps/<int:roadmap_id>", methods=["DELETE"])
+@login_required
 def remove_roadmap(roadmap_id: int):
     try:
-        deleted = db.delete_roadmap(roadmap_id)
+        deleted = db.delete_roadmap(roadmap_id, user_id=g.current_user["id"])
         if not deleted:
             return jsonify({"error": "Roadmap not found"}), 404
         return jsonify({"deleted": True, "id": roadmap_id})
@@ -362,7 +499,46 @@ def remove_roadmap(roadmap_id: int):
         return jsonify({"error": "Failed to delete roadmap"}), 500
 
 
+# --- SPA Frontend Catch-All (registered after all /api/* routes) ---
+
+
+@app.route("/api/<path:_unknown>", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+def api_not_found(_unknown: str):
+    return jsonify({"error": "API endpoint not found"}), 404
+
+
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def serve_frontend(path: str):
+    if not FRONTEND_DIST.exists():
+        return (
+            jsonify(
+                {
+                    "error": "Frontend build not found. Run 'npm run build' in frontend/."
+                }
+            ),
+            503,
+        )
+
+    if path:
+        candidate = (FRONTEND_DIST / path).resolve()
+        try:
+            is_inside = candidate.is_relative_to(FRONTEND_DIST)
+        except ValueError:
+            is_inside = False
+
+        if is_inside and candidate.is_file():
+            return send_from_directory(FRONTEND_DIST, path)
+
+    index_path = FRONTEND_DIST / "index.html"
+    if not index_path.is_file():
+        return jsonify({"error": "frontend/dist/index.html not found"}), 503
+
+    return send_from_directory(FRONTEND_DIST, "index.html")
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     debug = os.getenv("FLASK_DEBUG", "1") == "1"
-    app.run(host="127.0.0.1", port=port, debug=debug)
+    host = os.getenv("HOST", "127.0.0.1")
+    app.run(host=host, port=port, debug=debug)
