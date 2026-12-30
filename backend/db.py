@@ -6,15 +6,21 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
 try:
     import mysql.connector
-    from mysql.connector import Error as MySQLError
 except ImportError:  # pragma: no cover
     mysql = None
-    MySQLError = Exception
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover
+    psycopg = None
+    dict_row = None
 
 BASE_DIR = Path(__file__).resolve().parent
 SQLITE_PATH = BASE_DIR / "skillroute.db"
@@ -76,6 +82,54 @@ MYSQL_TABLE_STATEMENTS = [
     """,
 ]
 
+POSTGRES_TABLE_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      email VARCHAR(255) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS roadmaps (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NULL REFERENCES users(id) ON DELETE CASCADE,
+      title VARCHAR(200) NOT NULL,
+      target_role VARCHAR(150) NOT NULL,
+      level VARCHAR(50) NOT NULL,
+      weekly_hours INTEGER NOT NULL DEFAULT 10,
+      total_weeks INTEGER NOT NULL DEFAULT 4,
+      estimated_hours INTEGER NOT NULL DEFAULT 40,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_roadmaps_user_id ON roadmaps(user_id)",
+    """
+    CREATE TABLE IF NOT EXISTS phases (
+      id SERIAL PRIMARY KEY,
+      roadmap_id INTEGER NOT NULL REFERENCES roadmaps(id) ON DELETE CASCADE,
+      phase_order INTEGER NOT NULL,
+      title VARCHAR(200) NOT NULL,
+      duration_weeks INTEGER NOT NULL DEFAULT 1,
+      summary TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS modules (
+      id SERIAL PRIMARY KEY,
+      phase_id INTEGER NOT NULL REFERENCES phases(id) ON DELETE CASCADE,
+      module_order INTEGER NOT NULL,
+      title VARCHAR(200) NOT NULL,
+      resource_type VARCHAR(50) DEFAULT 'guide',
+      duration_hours NUMERIC(5,1) DEFAULT 2.0,
+      is_completed SMALLINT NOT NULL DEFAULT 0
+    )
+    """,
+]
+
 SQLITE_TABLE_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS users (
@@ -128,6 +182,27 @@ SQLITE_TABLE_STATEMENTS = [
 ]
 
 
+def _database_url() -> str:
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def _connect_postgres():
+    if psycopg is None:
+        raise RuntimeError("psycopg is not installed")
+    url = _database_url()
+    if not url:
+        raise RuntimeError("DATABASE_URL is not set")
+    parsed = urlparse(url)
+    sslmode = "require" if "sslmode=" not in url and parsed.hostname not in ("localhost", "127.0.0.1") else None
+    kwargs: dict[str, Any] = {"row_factory": dict_row}
+    if sslmode:
+        kwargs["sslmode"] = sslmode
+    return psycopg.connect(url, **kwargs)
+
+
 def _mysql_config(include_database: bool = True) -> dict[str, Any]:
     db_name = os.getenv("MYSQL_DB") or os.getenv("MYSQL_DATABASE") or "skillroute"
     cfg: dict[str, Any] = {
@@ -149,6 +224,18 @@ def _connect_sqlite() -> sqlite3.Connection:
     return conn
 
 
+def _init_postgres() -> str:
+    conn = _connect_postgres()
+    try:
+        with conn.cursor() as cur:
+            for stmt in POSTGRES_TABLE_STATEMENTS:
+                cur.execute(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+    return "postgres"
+
+
 def _migrate_mysql_user_id(cursor: Any, db_name: str) -> None:
     cursor.execute(
         """
@@ -161,7 +248,6 @@ def _migrate_mysql_user_id(cursor: Any, db_name: str) -> None:
     if not has_col:
         cursor.execute("ALTER TABLE roadmaps ADD COLUMN user_id INT NULL AFTER id")
         cursor.execute("CREATE INDEX idx_roadmaps_user_id ON roadmaps(user_id)")
-        logger.info("Migrated MySQL roadmaps table to add nullable user_id column.")
 
 
 def _migrate_sqlite_user_id(conn: sqlite3.Connection) -> None:
@@ -170,17 +256,14 @@ def _migrate_sqlite_user_id(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE roadmaps ADD COLUMN user_id INTEGER NULL REFERENCES users(id) ON DELETE CASCADE"
         )
-        logger.info("Migrated SQLite roadmaps table to add nullable user_id column.")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_roadmaps_user_id ON roadmaps(user_id)")
 
 
 def _init_mysql() -> str:
     if mysql is None:
         raise RuntimeError("mysql-connector-python is not installed")
-
     db_name = _mysql_config(include_database=True)["database"]
     safe_db = db_name.replace("`", "")
-
     conn = mysql.connector.connect(**_mysql_config(include_database=False))
     try:
         cursor = conn.cursor()
@@ -214,7 +297,6 @@ def _init_sqlite() -> str:
 
 
 def init_db(force: bool = False) -> str:
-    """Initialize database tables using MySQL if available, else SQLite fallback."""
     global _ACTIVE_ENGINE
     if _ACTIVE_ENGINE is not None and not force:
         return _ACTIVE_ENGINE
@@ -223,18 +305,23 @@ def init_db(force: bool = False) -> str:
 
     if preferred == "sqlite":
         _ACTIVE_ENGINE = _init_sqlite()
-        logger.info("Using SQLite database at %s (DB_ENGINE=sqlite)", SQLITE_PATH)
         return _ACTIVE_ENGINE
+
+    if preferred in ("postgres", "postgresql") or _database_url():
+        try:
+            _ACTIVE_ENGINE = _init_postgres()
+            logger.info("Using PostgreSQL database via DATABASE_URL")
+            return _ACTIVE_ENGINE
+        except Exception as exc:
+            if preferred in ("postgres", "postgresql"):
+                raise
+            logger.warning("PostgreSQL unavailable (%s). Trying MySQL/SQLite.", exc)
 
     try:
         _ACTIVE_ENGINE = _init_mysql()
         logger.info("Using MySQL database '%s'", _mysql_config()["database"])
     except Exception as exc:
-        logger.warning(
-            "MySQL unavailable (%s). Falling back to SQLite at %s",
-            exc,
-            SQLITE_PATH,
-        )
+        logger.warning("MySQL unavailable (%s). Falling back to SQLite.", exc)
         _ACTIVE_ENGINE = _init_sqlite()
 
     return _ACTIVE_ENGINE
@@ -248,13 +335,13 @@ def get_engine() -> str:
 
 @contextmanager
 def get_db():
-    """Yield (connection, engine) with automatic cleanup."""
     engine = get_engine()
-    if engine == "mysql":
+    if engine == "postgres":
+        conn = _connect_postgres()
+    elif engine == "mysql":
         conn = mysql.connector.connect(**_mysql_config(include_database=True))
     else:
         conn = _connect_sqlite()
-
     try:
         yield conn, engine
     finally:
@@ -262,17 +349,33 @@ def get_db():
 
 
 def _sql(query: str, engine: str) -> str:
-    """Convert %s placeholders to ? when running on SQLite."""
     return query.replace("%s", "?") if engine == "sqlite" else query
 
 
 def _execute(conn: Any, engine: str, query: str, params: tuple = ()):
     formatted = _sql(query, engine)
+    if engine == "postgres":
+        cur = conn.cursor()
+        cur.execute(formatted, params)
+        return cur
     if engine == "mysql":
         cur = conn.cursor(dictionary=True)
         cur.execute(formatted, params)
         return cur
     return conn.execute(formatted, params)
+
+
+def _insert_returning_id(conn: Any, engine: str, query: str, params: tuple) -> int:
+    if engine == "postgres":
+        cur = conn.cursor()
+        cur.execute(query.rstrip().rstrip(";") + " RETURNING id", params)
+        row = cur.fetchone()
+        return int(row["id"])
+    cur = _execute(conn, engine, query, params)
+    row_id = int(cur.lastrowid)
+    if engine == "mysql":
+        cur.close()
+    return row_id
 
 
 def _to_json_value(value: Any) -> Any:
@@ -319,10 +422,7 @@ def _compute_stats(phases: list[dict[str, Any]]) -> dict[str, Any]:
                 completed_modules += 1
                 completed_hours += hrs
 
-    completion_pct = (
-        round((completed_modules / total_modules) * 100) if total_modules else 0
-    )
-
+    completion_pct = round((completed_modules / total_modules) * 100) if total_modules else 0
     return {
         "total_phases": len(phases),
         "completed_phases": completed_phases,
@@ -338,37 +438,27 @@ def _compute_stats(phases: list[dict[str, Any]]) -> dict[str, Any]:
 def _is_unique_violation(exc: Exception) -> bool:
     if isinstance(exc, sqlite3.IntegrityError):
         return "unique" in str(exc).lower()
-    errno = getattr(exc, "errno", None)
-    return errno == 1062
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    return getattr(exc, "errno", None) == 1062
 
 
 class EmailAlreadyExistsError(Exception):
     """Raised when registering an email that already exists."""
 
 
-# --- User helpers ---
-
-
 def create_user(name: str, email: str, password_hash: str) -> dict[str, Any]:
-    """Create a user record and return its public fields."""
     norm_email = email.strip().lower()
     clean_name = name.strip()[:120]
     with get_db() as (conn, engine):
         try:
-            cur = _execute(
+            user_id = _insert_returning_id(
                 conn,
                 engine,
-                """
-                INSERT INTO users (name, email, password_hash)
-                VALUES (%s, %s, %s)
-                """,
+                "INSERT INTO users (name, email, password_hash) VALUES (%s, %s, %s)",
                 (clean_name, norm_email[:255], password_hash),
             )
-            user_id = int(cur.lastrowid)
-            if engine == "mysql":
-                cur.close()
             conn.commit()
-
             fetch = _execute(
                 conn,
                 engine,
@@ -389,7 +479,6 @@ def create_user(name: str, email: str, password_hash: str) -> dict[str, Any]:
 
 
 def get_user_by_email(email: str) -> dict[str, Any] | None:
-    """Return full user record (including password_hash) for authentication."""
     norm_email = email.strip().lower()
     with get_db() as (conn, engine):
         cur = _execute(
@@ -405,7 +494,6 @@ def get_user_by_email(email: str) -> dict[str, Any] | None:
 
 
 def get_user_by_id(user_id: int) -> dict[str, Any] | None:
-    """Return public user record by ID (without password_hash)."""
     with get_db() as (conn, engine):
         cur = _execute(
             conn,
@@ -419,9 +507,6 @@ def get_user_by_id(user_id: int) -> dict[str, Any] | None:
         return _public_user(row) if row else None
 
 
-# --- Roadmap helpers (scoped to user_id) ---
-
-
 def _fetch_roadmap_with_conn(
     conn: Any, engine: str, roadmap_id: int, user_id: int | None = None
 ) -> dict[str, Any] | None:
@@ -433,12 +518,7 @@ def _fetch_roadmap_with_conn(
             (roadmap_id, int(user_id)),
         )
     else:
-        cur = _execute(
-            conn,
-            engine,
-            "SELECT * FROM roadmaps WHERE id = %s",
-            (roadmap_id,),
-        )
+        cur = _execute(conn, engine, "SELECT * FROM roadmaps WHERE id = %s", (roadmap_id,))
     row = cur.fetchone()
     if engine == "mysql":
         cur.close()
@@ -446,7 +526,6 @@ def _fetch_roadmap_with_conn(
         return None
 
     roadmap = _row_to_dict(row)
-
     phase_cur = _execute(
         conn,
         engine,
@@ -477,7 +556,6 @@ def _fetch_roadmap_with_conn(
         mod_rows = mod_cur.fetchall()
         if engine == "mysql":
             mod_cur.close()
-
         for m_row in mod_rows:
             mod = _format_module(m_row)
             parent = phase_map.get(int(mod["phase_id"]))
@@ -490,10 +568,9 @@ def _fetch_roadmap_with_conn(
 
 
 def create_roadmap(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
-    """Insert a roadmap owned by user_id with its phases and modules."""
     with get_db() as (conn, engine):
         try:
-            cur = _execute(
+            roadmap_id = _insert_returning_id(
                 conn,
                 engine,
                 """
@@ -511,12 +588,9 @@ def create_roadmap(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
                     int(payload["estimated_hours"]),
                 ),
             )
-            roadmap_id = int(cur.lastrowid)
-            if engine == "mysql":
-                cur.close()
 
             for p_idx, phase in enumerate(payload.get("phases", []), start=1):
-                p_cur = _execute(
+                phase_id = _insert_returning_id(
                     conn,
                     engine,
                     """
@@ -532,9 +606,6 @@ def create_roadmap(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
                         str(phase.get("summary") or ""),
                     ),
                 )
-                phase_id = int(p_cur.lastrowid)
-                if engine == "mysql":
-                    p_cur.close()
 
                 for m_idx, mod in enumerate(phase.get("modules", []), start=1):
                     m_cur = _execute(
@@ -568,7 +639,6 @@ def create_roadmap(payload: dict[str, Any], user_id: int) -> dict[str, Any]:
 
 
 def list_roadmaps(user_id: int) -> list[dict[str, Any]]:
-    """Return all saved roadmaps owned by user_id ordered newest first."""
     with get_db() as (conn, engine):
         cur = _execute(
             conn,
@@ -579,7 +649,6 @@ def list_roadmaps(user_id: int) -> list[dict[str, Any]]:
         rows = cur.fetchall()
         if engine == "mysql":
             cur.close()
-
         roadmaps: list[dict[str, Any]] = []
         for row in rows:
             item = _fetch_roadmap_with_conn(conn, engine, int(row["id"]), user_id=user_id)
@@ -589,7 +658,6 @@ def list_roadmaps(user_id: int) -> list[dict[str, Any]]:
 
 
 def get_roadmap(roadmap_id: int, user_id: int) -> dict[str, Any] | None:
-    """Return a single roadmap owned by user_id with nested phases and modules."""
     with get_db() as (conn, engine):
         return _fetch_roadmap_with_conn(conn, engine, roadmap_id, user_id=user_id)
 
@@ -597,7 +665,6 @@ def get_roadmap(roadmap_id: int, user_id: int) -> dict[str, Any] | None:
 def toggle_module(
     module_id: int, user_id: int, is_completed: bool | None = None
 ) -> dict[str, Any] | None:
-    """Toggle (or explicitly set) completion state for a module owned by user_id."""
     with get_db() as (conn, engine):
         try:
             cur = _execute(
@@ -641,7 +708,6 @@ def toggle_module(
                 touch.close()
 
             conn.commit()
-
             m_cur = _execute(conn, engine, "SELECT * FROM modules WHERE id = %s", (module_id,))
             updated_mod = _format_module(m_cur.fetchone())
             if engine == "mysql":
@@ -659,7 +725,6 @@ def toggle_module(
 
 
 def delete_roadmap(roadmap_id: int, user_id: int) -> bool:
-    """Delete a roadmap owned by user_id and cascade-delete its phases and modules."""
     with get_db() as (conn, engine):
         try:
             cur = _execute(
