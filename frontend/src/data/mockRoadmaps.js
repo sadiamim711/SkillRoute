@@ -72,8 +72,8 @@ export function getRoadmapStats(roadmap) {
 
   return {
     totalWeeks,
-    totalHours,
-    completedHours,
+    totalHours: Math.round(totalHours * 10) / 10,
+    completedHours: Math.round(completedHours * 10) / 10,
     totalModules,
     completedModules,
     inProgressModules: totalModules - completedModules,

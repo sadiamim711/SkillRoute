@@ -8,8 +8,6 @@ export default function GoalForm({
   onChange,
   onGenerate,
   isLoading,
-  activeStatus,
-  onPreviewState,
 }) {
   const [validationError, setValidationError] = useState('');
 
@@ -215,42 +213,6 @@ export default function GoalForm({
             )}
           </button>
         </form>
-      </div>
-
-      {/* Subtle UI state previewer for hackathon testing */}
-      <div className="rounded-2xl border border-dashed border-slate-300 bg-white/70 p-4">
-        <div className="mb-2.5 flex items-center justify-between">
-          <span className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
-            Preview UI States
-          </span>
-          <span className="font-mono text-[10px] text-slate-400">mock tester</span>
-        </div>
-        <div className="grid grid-cols-4 gap-1.5">
-          {[
-            { id: 'ready', label: 'Ready' },
-            { id: 'loading', label: 'Loading' },
-            { id: 'empty', label: 'Empty' },
-            { id: 'error', label: 'Error' },
-          ].map((stateItem) => {
-            const active = activeStatus === stateItem.id;
-            return (
-              <button
-                key={stateItem.id}
-                type="button"
-                onClick={() => onPreviewState(stateItem.id)}
-                className={`cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition ${
-                  active
-                    ? stateItem.id === 'error'
-                      ? 'border-rose-300 bg-rose-50 text-rose-700'
-                      : 'border-slate-900 bg-slate-900 text-white'
-                    : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
-                }`}
-              >
-                {stateItem.label}
-              </button>
-            );
-          })}
-        </div>
       </div>
     </aside>
   );

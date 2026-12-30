@@ -1,0 +1,38 @@
+﻿CREATE DATABASE IF NOT EXISTS skillroute
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE skillroute;
+
+CREATE TABLE IF NOT EXISTS roadmaps (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  target_role VARCHAR(150) NOT NULL,
+  level VARCHAR(50) NOT NULL,
+  weekly_hours INT NOT NULL DEFAULT 10,
+  total_weeks INT NOT NULL DEFAULT 4,
+  estimated_hours INT NOT NULL DEFAULT 40,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS phases (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  roadmap_id INT NOT NULL,
+  phase_order INT NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  duration_weeks INT NOT NULL DEFAULT 1,
+  summary TEXT,
+  FOREIGN KEY (roadmap_id) REFERENCES roadmaps(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS modules (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  phase_id INT NOT NULL,
+  module_order INT NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  resource_type VARCHAR(50) DEFAULT 'guide',
+  duration_hours DECIMAL(5,1) DEFAULT 2.0,
+  is_completed TINYINT(1) NOT NULL DEFAULT 0,
+  FOREIGN KEY (phase_id) REFERENCES phases(id) ON DELETE CASCADE
+);

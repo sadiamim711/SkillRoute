@@ -7,3 +7,6 @@ __pycache__/
 .env.local
 dist/
 build/
+
+backend/skillroute.db
+*.db

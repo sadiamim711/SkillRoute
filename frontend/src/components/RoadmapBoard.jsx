@@ -148,14 +148,14 @@ function ErrorState({ message, onRetry, onLoadSample }) {
         </svg>
       </div>
       <span className="mb-2 rounded-full bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-700">
-        MOCK_API_ERROR
+        API_ERROR
       </span>
       <h3 className="font-display text-xl font-bold text-slate-900">
-        Unable to generate roadmap
+        Unable to load roadmap
       </h3>
       <p className="mt-2 max-w-md text-sm text-slate-500">
         {message ||
-          'We hit a simulated error while building this learning route. Check your goal settings and retry, or load sample data.'}
+          'Something went wrong while communicating with the SkillRoute backend API. Please try again.'}
       </p>
       <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
         <button
@@ -170,7 +170,7 @@ function ErrorState({ message, onRetry, onLoadSample }) {
           onClick={onLoadSample}
           className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
         >
-          Load Sample Instead
+          Generate Sample Roadmap
         </button>
       </div>
     </div>
@@ -181,9 +181,8 @@ export default function RoadmapBoard({
   roadmap,
   status,
   errorMessage,
-  isSaved,
   onToggleModule,
-  onSaveRoute,
+  onDeleteRoute,
   onLoadSample,
   onRetry,
 }) {
@@ -276,9 +275,15 @@ export default function RoadmapBoard({
               <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-medium text-slate-600">
                 {roadmap.weeklyHours} hrs/wk
               </span>
-              {roadmap.isSample && (
-                <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">
-                  Sample Route
+              {roadmap.source && (
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                    roadmap.source === 'gemini'
+                      ? 'bg-sky-50 text-sky-700 ring-sky-200'
+                      : 'bg-amber-50 text-amber-800 ring-amber-200'
+                  }`}
+                >
+                  {roadmap.source === 'gemini' ? 'Gemini AI' : 'Fallback'}
                 </span>
               )}
               <span className="text-[11px] text-slate-400">Updated {roadmap.updatedAt}</span>
@@ -294,16 +299,12 @@ export default function RoadmapBoard({
 
           <button
             type="button"
-            onClick={() => onSaveRoute(roadmap)}
-            className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 self-start rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
-              isSaved
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
-            }`}
+            onClick={() => onDeleteRoute(roadmap.id)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 self-start rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
           >
             <svg
               viewBox="0 0 24 24"
-              fill={isSaved ? 'currentColor' : 'none'}
+              fill="none"
               className="h-4 w-4"
               stroke="currentColor"
               strokeWidth="2"
@@ -311,9 +312,11 @@ export default function RoadmapBoard({
               strokeLinejoin="round"
               aria-hidden="true"
             >
-              <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+              <path d="M3 6h18" />
+              <path d="M8 6V4h8v2" />
+              <path d="M19 6l-1 14H6L5 6" />
             </svg>
-            {isSaved ? 'Saved' : 'Save Route'}
+            Delete Route
           </button>
         </div>
 

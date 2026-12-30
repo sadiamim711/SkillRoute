@@ -2,6 +2,7 @@ export default function Navbar({
   activeView,
   onChangeView,
   savedCount,
+  dbEngine,
   onLoadSample,
   onReset,
 }) {
@@ -37,7 +38,7 @@ export default function Navbar({
                 SkillRoute
               </span>
               <span className="hidden rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-teal-700 uppercase sm:inline-flex">
-                Mock UI
+                {dbEngine ? dbEngine : 'API'}
               </span>
             </div>
             <p className="hidden text-[11px] font-medium text-slate-500 sm:block">

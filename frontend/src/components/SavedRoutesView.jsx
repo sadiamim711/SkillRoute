@@ -15,7 +15,7 @@ export default function SavedRoutesView({
             Saved Routes
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Switch between saved mock roadmaps or open one in the workspace to update progress.
+            Switch between saved roadmaps or open one in the workspace to update progress.
           </p>
         </div>
         <button
@@ -73,9 +73,15 @@ export default function SavedRoutesView({
                     <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800">
                       {route.level}
                     </span>
-                    {route.isSample && (
-                      <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                        Sample
+                    {route.source && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          route.source === 'gemini'
+                            ? 'bg-sky-50 text-sky-700'
+                            : 'bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {route.source === 'gemini' ? 'Gemini' : 'Fallback'}
                       </span>
                     )}
                     {isActive && (

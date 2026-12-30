@@ -15,7 +15,7 @@ export default function PhaseCard({
 }) {
   const totalCount = phase.modules.length;
   const doneCount = phase.modules.filter((m) => m.completed).length;
-  const phaseHours = phase.modules.reduce((sum, m) => sum + m.hours, 0);
+  const phaseHours = Math.round(phase.modules.reduce((sum, m) => sum + m.hours, 0) * 10) / 10;
   const progressPct = totalCount === 0 ? 0 : Math.round((doneCount / totalCount) * 100);
   const isPhaseDone = totalCount > 0 && doneCount === totalCount;
   const isPhaseStarted = doneCount > 0 && !isPhaseDone;
@@ -193,13 +193,15 @@ export default function PhaseCard({
                       </div>
                     </div>
 
-                    <p
-                      className={`mt-1 text-xs leading-relaxed ${
-                        mod.completed ? 'text-slate-400' : 'text-slate-500'
-                      }`}
-                    >
-                      {mod.description}
-                    </p>
+                    {mod.description && (
+                      <p
+                        className={`mt-1 text-xs leading-relaxed ${
+                          mod.completed ? 'text-slate-400' : 'text-slate-500'
+                        }`}
+                      >
+                        {mod.description}
+                      </p>
+                    )}
                   </div>
                 </label>
               );
