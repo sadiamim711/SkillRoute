@@ -1,6 +1,8 @@
 # SkillRoute
 
-Structured learning-roadmap generator built with **React + Vite + Tailwind CSS** on the frontend and **Flask + MySQL (with SQLite fallback) + Google Gemini** on the backend.
+Structured learning-roadmap generator built with **React + Vite + Tailwind CSS** on the frontend and **Flask + PostgreSQL + Google Gemini** on the backend (SQLite for local use).
+
+**Live demo:** https://skillroute-iuo4.onrender.com · **Docs:** https://skillroute-iuo4.onrender.com/docs ([DOCS.md](DOCS.md))
 
 ## Features
 - Generate phased learning roadmaps from a target skill/role, level (`Beginner` / `Intermediate` / `Advanced`), and weekly study hours.
@@ -68,3 +70,20 @@ npm.cmd run dev
 | `GET` | `/api/roadmaps/<id>` | Get a single roadmap with phases, modules, and stats |
 | `PATCH` | `/api/modules/<id>/toggle` | Toggle (or set `is_completed`) on a module |
 | `DELETE` | `/api/roadmaps/<id>` | Delete a roadmap and cascade-delete its phases/modules |
+
+## Third-party and AI disclosure
+- **Libraries:** React, Vite, Tailwind CSS, Flask, Flask-CORS, Werkzeug, psycopg, mysql-connector-python, python-dotenv, google-genai, Gunicorn. Versions are in `requirements.txt` and `package-lock.json`.
+- **Services:** Google Gemini API (roadmap generation at runtime), Render (hosting and PostgreSQL).
+- **Google Antigravity:** AI coding agent that wrote most of the application code.
+- **Claude (Anthropic):** wrote the fix for checkbox sync and slow loading (commit 1510aa9), these docs and `test_api.py`.
+- **Team:** deployment, configuration and manual testing.
+
+## Simulated or hardcoded parts
+When Gemini is unavailable, the roadmap is a **hardcoded 3-phase template**, labelled **Fallback**. It is not AI output.
+
+## Limitations
+- Free hosting sleeps when idle, so the first request is slow.
+- The Gemini/Fallback label is not stored, so it can disappear after a reload.
+- No password reset, email verification or admin role.
+- Two visible windows do not sync live.
+- AI roadmaps have no learning-resource links and should be reviewed by the learner.

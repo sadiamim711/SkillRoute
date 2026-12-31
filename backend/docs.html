@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SkillRoute Docs</title><style>:root{color-scheme:light dark}body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:auto;padding:24px;overflow-wrap:anywhere}pre{overflow:auto;padding:12px;border:1px solid #8886}</style>
+<h1>SkillRoute — Documentation</h1>
+<p><strong>Live app:</strong> https://skillroute-iuo4.onrender.com · <strong>Source:</strong> https://github.com/sadiamim711/SkillRoute</p>
+<h2>Overview</h2>
+<ul>
+<li><strong>Domain:</strong> SDG 8, Decent Work and Economic Growth. <strong>UN target:</strong> 8.6 (reduce youth not in employment, education or training).</li>
+<li><strong>Users:</strong> students and early job seekers.</li>
+<li><strong>Problem:</strong> learners often do not know what to study first or how to pace it.</li>
+<li><strong>Solution:</strong> enter a target skill, level and weekly hours; get a phased roadmap and track progress.</li>
+</ul>
+<h2>Working features</h2>
+<p>Register and sign in, AI roadmap generation, module checkboxes with progress, filters, saved routes, delete.</p>
+<h2>Demo credentials</h2>
+<p>There is one role (User). There is no admin panel.</p>
+<ul>
+<li>Email: <code>judge@skillroute.demo</code></li>
+<li>Password: <code>SkillDemo#2026</code></li>
+</ul>
+<h2>Test steps</h2>
+<ol>
+<li>Sign in with the demo account (the first load may take about a minute).</li>
+<li>Sample input: <code>Data Analyst</code>, Beginner, 10 hours. Click <strong>Generate Roadmap</strong>.</li>
+<li>Expect a saved roadmap marked <strong>Gemini AI</strong>, or <strong>Fallback</strong> if AI is unavailable.</li>
+<li>Tick two modules and refresh. The ticks should remain.</li>
+<li>Open <strong>Saved Routes</strong>, reopen the roadmap, then delete it.</li>
+</ol>
+<h2>System setup</h2>
+<p>Python 3 and Node.js are required.</p>
+<pre><code>cd frontend
+npm ci
+npm run build
+cd ../backend
+pip install -r requirements.txt
+python app.py
+</code></pre>
+<p>Open http://127.0.0.1:5000. Environment variables: <code>SECRET_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GEMINI_MODEL</code>, <code>DATABASE_URL</code>, <code>DB_ENGINE</code> (use <code>sqlite</code> locally). Never commit real values.</p>
+<p>Repeatable API tests: <code>cd backend</code> then <code>python -m unittest test_api</code>.</p>
+<h2>Third-party and AI disclosure</h2>
+<ul>
+<li><strong>Libraries:</strong> React, Vite, Tailwind CSS, Flask, Flask-CORS, Werkzeug, psycopg, mysql-connector-python, python-dotenv, google-genai, Gunicorn. Versions are in <code>requirements.txt</code> and <code>package-lock.json</code>.</li>
+<li><strong>Services:</strong> Google Gemini API (roadmap generation at runtime), Render (hosting and PostgreSQL).</li>
+<li><strong>Google Antigravity:</strong> AI coding agent that wrote most of the application code.</li>
+<li><strong>Claude (Anthropic):</strong> wrote the fix for checkbox sync and slow loading (commit 1510aa9), these docs and <code>test_api.py</code>.</li>
+<li><strong>Team:</strong> deployment, configuration and manual testing.</li>
+</ul>
+<h2>Simulated or hardcoded parts</h2>
+<p>When Gemini is unavailable, the roadmap is a <strong>hardcoded 3-phase template</strong>, labelled <strong>Fallback</strong>. It is not AI output.</p>
+<h2>Limitations</h2>
+<ul>
+<li>Free hosting sleeps when idle, so the first request is slow.</li>
+<li>The Gemini/Fallback label is not stored, so it can disappear after a reload.</li>
+<li>No password reset, email verification or admin role.</li>
+<li>Two visible windows do not sync live.</li>
+<li>AI roadmaps have no learning-resource links and should be reviewed by the learner.</li>
+</ul>

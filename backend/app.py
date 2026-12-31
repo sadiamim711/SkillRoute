@@ -502,6 +502,11 @@ def remove_roadmap(roadmap_id: int):
         return jsonify({"error": "Failed to delete roadmap"}), 500
 
 
+@app.route("/docs", methods=["GET"])
+def docs_page():
+    return send_from_directory(Path(__file__).resolve().parent, "docs.html")
+
+
 # --- SPA Frontend Catch-All (registered after all /api/* routes) ---
 
 
