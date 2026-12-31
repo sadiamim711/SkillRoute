@@ -4,4 +4,4 @@ python-dotenv
 mysql-connector-python
 google-genai
 gunicorn
-psycopg[binary]
+psycopg[binary,pool]

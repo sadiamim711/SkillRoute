@@ -38,6 +38,10 @@ export default function App() {
 
   const toastTimerRef = useRef(null);
   const lastActionRef = useRef(null);
+  const pendingRef = useRef(new Map()); // moduleId -> { desired, confirmed, done }
+  const editSeqRef = useRef(0);
+  const openSeqRef = useRef(0);
+  const generatingRef = useRef(false);
 
   const showToast = useCallback((message, tone = 'info') => {
     setToast({ message, tone });
@@ -173,7 +177,8 @@ export default function App() {
 
   async function handleGenerate(values) {
     const targetRole = values.targetSkill.trim();
-    if (!targetRole) return;
+    if (!targetRole || generatingRef.current) return;
+    generatingRef.current = true;
 
     lastActionRef.current = () => handleGenerate(values);
     setActiveView('workspace');
@@ -188,6 +193,7 @@ export default function App() {
         weekly_hours: Number(values.weeklyHours),
       });
 
+      editSeqRef.current += 1;
       setActiveRoadmap(created);
       setSavedRoutes((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
       setStatus('ready');
@@ -204,79 +210,83 @@ export default function App() {
       setStatus('error');
       showToast(err.message || 'Failed to generate roadmap', 'error');
     } finally {
+      generatingRef.current = false;
       setIsGenerating(false);
     }
   }
 
-  async function handleToggleModule(phaseId, moduleId) {
-    if (!activeRoadmap) return;
+  function setModuleCompleted(moduleId, completed) {
+    const apply = (route) =>
+      route && {
+        ...route,
+        phases: route.phases.map((phase) => ({
+          ...phase,
+          modules: phase.modules.map((m) => (m.id === moduleId ? { ...m, completed } : m)),
+        })),
+      };
+    setActiveRoadmap(apply);
+    setSavedRoutes((prev) => prev.map(apply));
+  }
 
-    const previousRoadmap = activeRoadmap;
-    const targetMod = activeRoadmap.phases
+  // One request at a time per module; the latest click wins.
+  function handleToggleModule(phaseId, moduleId) {
+    const mod = activeRoadmap?.phases
       .find((p) => p.id === phaseId)
       ?.modules.find((m) => m.id === moduleId);
-    if (!targetMod) return;
+    if (!mod) return;
 
-    const nextCompleted = !targetMod.completed;
-
-    const optimistic = {
-      ...activeRoadmap,
-      updatedAt: 'Just now',
-      phases: activeRoadmap.phases.map((phase) =>
-        phase.id !== phaseId
-          ? phase
-          : {
-              ...phase,
-              modules: phase.modules.map((mod) =>
-                mod.id !== moduleId ? mod : { ...mod, completed: nextCompleted }
-              ),
-            }
-      ),
-    };
-
-    setActiveRoadmap(optimistic);
-    setSavedRoutes((prev) =>
-      prev.map((route) => (route.id === optimistic.id ? optimistic : route))
-    );
-
-    try {
-      const result = await toggleModule(moduleId, nextCompleted);
-      const serverCompleted = Boolean(result?.module?.is_completed);
-      const serverStats = result?.stats || null;
-
-      const synced = {
-        ...optimistic,
-        stats: serverStats ?? optimistic.stats,
-        phases: optimistic.phases.map((phase) =>
-          phase.id !== phaseId
-            ? phase
-            : {
-                ...phase,
-                modules: phase.modules.map((mod) =>
-                  mod.id !== moduleId ? mod : { ...mod, completed: serverCompleted }
-                ),
-              }
-        ),
-      };
-
-      setActiveRoadmap(synced);
-      setSavedRoutes((prev) =>
-        prev.map((route) => (route.id === synced.id ? synced : route))
-      );
-    } catch (err) {
-      if (err.status === 401) {
-        handleUnauthorized();
-        return;
-      }
-      setActiveRoadmap(previousRoadmap);
-      setSavedRoutes((prev) =>
-        prev.map((route) =>
-          route.id === previousRoadmap.id ? previousRoadmap : route
-        )
-      );
-      showToast(err.message || 'Could not update module status.', 'error');
+    editSeqRef.current += 1;
+    const running = pendingRef.current.get(moduleId);
+    const next = !(running ? running.desired : mod.completed);
+    setModuleCompleted(moduleId, next);
+    if (running) {
+      running.desired = next;
+      return;
     }
+
+    const entry = { desired: next, confirmed: mod.completed };
+    pendingRef.current.set(moduleId, entry);
+    entry.done = (async () => {
+      try {
+        while (entry.desired !== entry.confirmed) {
+          const result = await toggleModule(moduleId, entry.desired);
+          entry.confirmed = Boolean(result.module.is_completed);
+        }
+      } catch (err) {
+        if (err.status === 401) return handleUnauthorized();
+        setModuleCompleted(moduleId, entry.confirmed);
+        showToast(err.message || 'Could not update module status.', 'error');
+      } finally {
+        pendingRef.current.delete(moduleId);
+      }
+    })();
   }
+
+  // Pick up changes from other tabs, never overwriting newer local edits.
+  const refreshRoutes = useCallback(async () => {
+    if (pendingRef.current.size) return;
+    const seq = editSeqRef.current;
+    try {
+      const routes = await listRoadmaps();
+      if (seq !== editSeqRef.current || pendingRef.current.size) return;
+      setSavedRoutes(routes);
+      setActiveRoadmap((cur) => cur && (routes.find((r) => r.id === cur.id) || null));
+    } catch (err) {
+      if (err.status === 401) handleUnauthorized();
+    }
+  }, [handleUnauthorized]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const onVisible = () => document.visibilityState === 'visible' && refreshRoutes();
+    const onLeave = (e) => pendingRef.current.size && e.preventDefault();
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('beforeunload', onLeave);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('beforeunload', onLeave);
+    };
+  }, [user, refreshRoutes]);
 
   async function handleOpenSavedRoute(routeId) {
     lastActionRef.current = () => handleOpenSavedRoute(routeId);
@@ -284,8 +294,11 @@ export default function App() {
     setStatus('loading');
     setErrorMessage('');
 
+    const seq = ++openSeqRef.current;
     try {
+      await Promise.all([...pendingRef.current.values()].map((e) => e.done));
       const detail = await getRoadmap(routeId);
+      if (seq !== openSeqRef.current) return;
       setActiveRoadmap(detail);
       setSavedRoutes((prev) =>
         prev.map((route) => (route.id === detail.id ? detail : route))
@@ -312,6 +325,7 @@ export default function App() {
     const target = savedRoutes.find((r) => r.id === routeId) || activeRoadmap;
     try {
       await deleteRoadmap(routeId);
+      editSeqRef.current += 1;
       setSavedRoutes((prev) => prev.filter((r) => r.id !== routeId));
 
       if (activeRoadmap?.id === routeId) {
@@ -343,17 +357,7 @@ export default function App() {
 
   function handleChangeView(view) {
     setActiveView(view);
-    if (view === 'saved') {
-      listRoadmaps()
-        .then((routes) => setSavedRoutes(routes))
-        .catch((err) => {
-          if (err.status === 401) {
-            handleUnauthorized();
-            return;
-          }
-          showToast(err.message || 'Could not refresh saved routes.', 'error');
-        });
-    }
+    if (view === 'saved') refreshRoutes();
   }
 
   function handleRetry() {

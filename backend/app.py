@@ -265,7 +265,10 @@ def _generate_with_gemini(
     if genai is None or not _is_valid_api_key(api_key):
         raise RuntimeError("GEMINI_API_KEY not configured")
 
-    client = genai.Client(api_key=api_key.strip())
+    client = genai.Client(
+        api_key=api_key.strip(),
+        http_options=genai_types.HttpOptions(timeout=45_000),  # milliseconds
+    )
     model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
     prompt = (

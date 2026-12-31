@@ -189,7 +189,7 @@ def _database_url() -> str:
     return url
 
 
-def _connect_postgres():
+def _postgres_args() -> tuple[str, dict[str, Any]]:
     if psycopg is None:
         raise RuntimeError("psycopg is not installed")
     url = _database_url()
@@ -200,7 +200,28 @@ def _connect_postgres():
     kwargs: dict[str, Any] = {"row_factory": dict_row}
     if sslmode:
         kwargs["sslmode"] = sslmode
+    return url, kwargs
+
+
+def _connect_postgres():
+    url, kwargs = _postgres_args()
     return psycopg.connect(url, **kwargs)
+
+
+_PG_POOL = None
+
+
+def _pg_pool():
+    global _PG_POOL
+    if _PG_POOL is None:
+        from psycopg_pool import ConnectionPool
+
+        url, kwargs = _postgres_args()
+        _PG_POOL = ConnectionPool(
+            url, kwargs=kwargs, min_size=1, max_size=5, open=True,
+            check=ConnectionPool.check_connection,
+        )
+    return _PG_POOL
 
 
 def _mysql_config(include_database: bool = True) -> dict[str, Any]:
@@ -337,8 +358,10 @@ def get_engine() -> str:
 def get_db():
     engine = get_engine()
     if engine == "postgres":
-        conn = _connect_postgres()
-    elif engine == "mysql":
+        with _pg_pool().connection() as conn:
+            yield conn, engine
+        return
+    if engine == "mysql":
         conn = mysql.connector.connect(**_mysql_config(include_database=True))
     else:
         conn = _connect_sqlite()
@@ -649,11 +672,38 @@ def list_roadmaps(user_id: int) -> list[dict[str, Any]]:
         rows = cur.fetchall()
         if engine == "mysql":
             cur.close()
-        roadmaps: list[dict[str, Any]] = []
-        for row in rows:
-            item = _fetch_roadmap_with_conn(conn, engine, int(row["id"]), user_id=user_id)
-            if item is not None:
-                roadmaps.append(item)
+        roadmaps = [_row_to_dict(r) for r in rows]
+        if not roadmaps:
+            return []
+
+        def fetch_in(query: str, ids: list[int]) -> list[Any]:
+            if not ids:
+                return []
+            c = _execute(conn, engine, query.format(", ".join(["%s"] * len(ids))), tuple(ids))
+            found = c.fetchall()
+            if engine == "mysql":
+                c.close()
+            return found
+
+        by_route = {r["id"]: r for r in roadmaps}
+        for r in roadmaps:
+            r["phases"] = []
+        by_phase: dict[int, dict[str, Any]] = {}
+        for row in fetch_in(
+            "SELECT * FROM phases WHERE roadmap_id IN ({}) ORDER BY phase_order, id",
+            list(by_route),
+        ):
+            phase = {**_row_to_dict(row), "modules": []}
+            by_phase[phase["id"]] = phase
+            by_route[phase["roadmap_id"]]["phases"].append(phase)
+        for row in fetch_in(
+            "SELECT * FROM modules WHERE phase_id IN ({}) ORDER BY module_order, id",
+            list(by_phase),
+        ):
+            mod = _format_module(row)
+            by_phase[mod["phase_id"]]["modules"].append(mod)
+        for r in roadmaps:
+            r["stats"] = _compute_stats(r["phases"])
         return roadmaps
 
 
@@ -708,17 +758,9 @@ def toggle_module(
                 touch.close()
 
             conn.commit()
-            m_cur = _execute(conn, engine, "SELECT * FROM modules WHERE id = %s", (module_id,))
-            updated_mod = _format_module(m_cur.fetchone())
-            if engine == "mysql":
-                m_cur.close()
-
-            roadmap = _fetch_roadmap_with_conn(conn, engine, roadmap_id, user_id=user_id)
-            return {
-                "module": updated_mod,
-                "roadmap_id": roadmap_id,
-                "stats": roadmap["stats"] if roadmap else None,
-            }
+            updated = _format_module({**dict(row), "is_completed": new_val})
+            updated.pop("roadmap_id", None)
+            return {"module": updated, "roadmap_id": roadmap_id}
         except Exception:
             conn.rollback()
             raise

@@ -191,7 +191,7 @@ export async function getRoadmap(roadmapId) {
 }
 
 export async function toggleModule(moduleId, isCompleted) {
-  const options = { method: 'PATCH' };
+  const options = { method: 'PATCH', keepalive: true };
   if (typeof isCompleted === 'boolean') {
     options.body = JSON.stringify({ is_completed: isCompleted });
   }
